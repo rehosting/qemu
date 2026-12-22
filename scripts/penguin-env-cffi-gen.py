@@ -12,8 +12,8 @@
 #    The cdef uses real type names with `...` ellipses and is compiled
 #    against the actual QEMU headers using the same flags as the library
 #    build (harvested from compile_commands.json), so the C compiler is
-#    the layout authority. Bitfields and anonymous members are fully
-#    supported. The module is tied to the build's CPython ABI.
+#    the layout authority. Anonymous members are fully supported;
+#    bitfields are omitted. The module is tied to the build's CPython ABI.
 #
 # 2. An ABI-mode header (*_env.h) usable with plain ffi.cdef + dlopen on
 #    any Python. Every struct is layout-exact: verified field-by-field
@@ -23,6 +23,7 @@
 # Penguin prefers the compiled module and falls back to the header.
 
 import argparse
+import importlib.util
 import json
 import re
 import shlex
@@ -353,25 +354,41 @@ class EnvTypeExtractor:
 class ApiCdefEmitter:
     """
     Emit a cdef for CFFI API mode: real type names, `...` ellipsis in every
-    struct so the C compiler resolves all layout. Bitfields and anonymous
-    members are declared, not dropped. All pointers are void *.
+    struct so the C compiler resolves all layout. Anonymous members are
+    declared, not dropped. All pointers are void *.
+
+    Bitfields are omitted: the C compiler can't give cffi their offsets, so
+    cffi rejects them next to `...`, and guesses (wrongly, in some unions)
+    where they are inside an anonymous member. No target we build has one.
+
+    A named member whose type has no tag (CPUARMState.cp15) has no C name to
+    put a partial definition under, and cffi forbids `...` in an inline one.
+    Without `...`, cffi's API mode computes the size itself, and it gets it
+    wrong when the type holds an anonymous union: it flattens the union and
+    adds its members up. So such a type is given a name with
+    `typedef __typeof__(...)` in the module's C source (see `typedefs`) and
+    declared partial like every other struct.
     """
 
     def __init__(self, extractor):
         # Reuse the DWARF navigation helpers from the ABI extractor.
         self.x = extractor
         self.defs = []  # rendered top-level struct definitions, in order
+        self.typedefs = []  # C source naming the tagless types, in order
         self.die_refs = {}  # die offset -> "struct NAME" reference or None
         self.emitted_names = set()
         self.warnings = []
 
-    def _members_body(self, die, indent="    ", partial=True):
+    def _members_body(self, die, owner, indent="    ", partial=True):
         """
         Render member declarations. With partial=True a trailing `...;`
         lets the compiler resolve layout and unrenderable members are
-        simply omitted. With partial=False (anonymous inline types, where
-        cffi forbids ellipsis) every member must render; returns None if
-        any cannot.
+        simply omitted. With partial=False (anonymous members, which cffi
+        flattens into the struct around them and where it forbids ellipsis)
+        every member must render; returns None if any cannot.
+
+        `owner` is the C name of the type the members are reached from: the
+        nearest enclosing type that has one.
         """
         lines = []
         for child in die.iter_children():
@@ -379,9 +396,10 @@ class ApiCdefEmitter:
                 continue
             mname = self.x._die_name(child)
             type_die = self.x._type_die(child)
-            bits = child.attributes.get("DW_AT_bit_size")
-            rendered = self._member_type(type_die, indent=indent,
-                                         strict=not partial)
+            rendered = None
+            if "DW_AT_bit_size" not in child.attributes:
+                rendered = self._member_type(type_die, owner, mname,
+                                             indent=indent)
             if rendered is None:
                 if not partial:
                     return None
@@ -390,13 +408,7 @@ class ApiCdefEmitter:
                     f"{mname or '<anon>'} omitted")
                 continue
             ctype, suffix = rendered
-            if bits is not None:
-                if mname is None or suffix:
-                    if not partial:
-                        return None
-                    continue
-                lines.append(f"{indent}{ctype} {mname} : {bits.value};")
-            elif mname is None:
+            if mname is None:
                 # Anonymous struct/union member: keep it anonymous so
                 # flattened field access keeps working.
                 if "\n" in ctype:
@@ -409,15 +421,37 @@ class ApiCdefEmitter:
             lines.append(f"{indent}...;")
         return lines
 
-    def _inline_body(self, die, kind, indent):
-        inner = self._members_body(die, indent=indent + "    ", partial=False)
+    def _inline_body(self, die, owner, kind, indent):
+        inner = self._members_body(die, owner, indent=indent + "    ",
+                                   partial=False)
         if not inner:
             # None: unrepresentable member inside. Empty: a GNU zero-size
             # struct marker (e.g. end_reset_fields), which cffi sizes at 1.
             return None
         return "\n".join([f"{kind} {{", *inner, f"{indent}}}"])
 
-    def _member_type(self, type_die, indent="    ", strict=False):
+    def _name_tagless(self, die, owner, path):
+        """Name the tagless type of member `path` of `owner`; returns the name."""
+        if die.offset in self.die_refs:
+            return self.die_refs[die.offset]
+        if not any(c.tag == "DW_TAG_member" for c in die.iter_children()):
+            # A GNU zero-size struct marker (e.g. end_reset_fields).
+            return None
+        name = "penguin_env_{}__{}".format(
+            owner.split(" ")[-1], re.sub(r"\W", "", path.replace("[0]", "")))
+        self.die_refs[die.offset] = name
+        self.typedefs.append(
+            f"typedef __typeof__((({owner} *)0)->{path}) {name};")
+        body = self._members_body(die, name)
+        kind = "struct" if die.tag == "DW_TAG_structure_type" else "union"
+        self.defs.append("\n".join([f"typedef {kind} {{", *body, f"}} {name};"]))
+        return name
+
+    def _member_type(self, type_die, owner, path, indent="    "):
+        """
+        Resolve a member's type to (ctype, array_suffix), or None. `path` is
+        the member as reached from `owner` (None for an anonymous member).
+        """
         die = self.x._resolve_typedefs(type_die)
         if die is None:
             return None
@@ -431,30 +465,29 @@ class ApiCdefEmitter:
             ctype = BASE_TYPES.get(("unsigned", size))
             return (ctype, "") if ctype else None
         if die.tag == "DW_TAG_array_type":
-            element = self._member_type(self.x._type_die(die), indent=indent,
-                                        strict=strict)
-            if element is None:
-                return None
-            ctype, suffix = element
             dims = self.x._array_dims(die)
             if any(d <= 0 for d in dims):
                 return None
+            element = self._member_type(self.x._type_die(die), owner,
+                                        path + "[0]" * len(dims), indent=indent)
+            if element is None:
+                return None
+            ctype, suffix = element
             return (ctype, "".join(f"[{d}]" for d in dims) + suffix)
         if die.tag in ("DW_TAG_structure_type", "DW_TAG_union_type"):
             kind = "struct" if die.tag == "DW_TAG_structure_type" else "union"
             name = self.x._die_name(die)
-            if name and C_IDENT_RE.match(name) and not strict:
+            if name and C_IDENT_RE.match(name):
                 ref = self.emit(die)
-                if ref is None:
-                    return None
-                return (ref, "")
-            # Anonymous type -- or a named one needed inside an anonymous
-            # inline type, where cffi forbids partial (`...`) types: inline
-            # its complete definition. Field access is by member-name path,
-            # so the C compiler still verifies the layout.
+                return (ref, "") if ref else None
             if self.x._attr(die, "DW_AT_declaration"):
                 return None
-            body = self._inline_body(die, kind, indent)
+            if path is not None:
+                ref = self._name_tagless(die, owner, path)
+                return (ref, "") if ref else None
+            # Anonymous member: inline its complete definition, so flattened
+            # field access works. The C compiler still supplies the offsets.
+            body = self._inline_body(die, owner, kind, indent)
             if body is None:
                 return None
             return (body, "")
@@ -477,7 +510,7 @@ class ApiCdefEmitter:
             return self.die_refs[die.offset]
         self.emitted_names.add(name)
         self.die_refs[die.offset] = f"{kind} {name}"
-        body = self._members_body(die)
+        body = self._members_body(die, f"{kind} {name}")
         self.defs.append("\n".join([f"{kind} {name} {{", *body, "};"]))
         return self.die_refs[die.offset]
 
@@ -530,7 +563,30 @@ def harvest_compile_flags(build_dir, qemu_target):
     return flags
 
 
-def compile_env_module(build_dir, qemu_target, mode, api_cdef):
+def check_env_module(path):
+    """
+    Import a compiled module and resolve CPUArchState and every type nested in
+    it. cffi compares its layout with the C compiler's only when a type is
+    first used, so a module can compile and import and still be unusable.
+    """
+    spec = importlib.util.spec_from_file_location(path.name.split(".", 1)[0], path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    ffi = module.ffi
+    seen = set()
+    todo = [ffi.typeof("CPUArchState")]
+    while todo:
+        ctype = todo.pop()
+        while ctype.kind == "array":
+            ctype = ctype.item
+        if ctype.kind not in ("struct", "union") or ctype in seen:
+            continue
+        seen.add(ctype)
+        ffi.sizeof(ctype)
+        todo.extend(field.type for _, field in ctype.fields)
+
+
+def compile_env_module(build_dir, qemu_target, mode, api_cdef, api_source):
     module_name = "_penguin_qemu_env_{}_{}".format(
         mode, qemu_target.replace("-softmmu", "").replace("-", "_"))
     flags = harvest_compile_flags(build_dir, qemu_target)
@@ -539,7 +595,7 @@ def compile_env_module(build_dir, qemu_target, mode, api_cdef):
     builder.cdef(api_cdef)
     builder.set_source(
         module_name,
-        '#include "qemu/osdep.h"\n#include "cpu.h"\n',
+        f'#include "qemu/osdep.h"\n#include "cpu.h"\n{api_source}\n',
         # -UNDEBUG: distutils adds -DNDEBUG, which osdep.h rejects.
         # The cffi-generated source assigns opaque struct pointers (e.g.
         # CPUBreakpoint *, ARMMMUFaultInfo *) to the `void *` fields of the
@@ -558,8 +614,14 @@ def compile_env_module(build_dir, qemu_target, mode, api_cdef):
     )
     out_dir = build_dir / "penguin-qemu-env"
     out_dir.mkdir(exist_ok=True)
-    artifact = builder.compile(tmpdir=str(out_dir), verbose=False)
-    return Path(artifact).name
+    artifact = Path(builder.compile(tmpdir=str(out_dir), verbose=False))
+    try:
+        check_env_module(artifact)
+    except Exception as exc:
+        # A generator bug, not a missing toolchain: do not ship the module,
+        # and do not hide it behind the ABI-header fallback either.
+        raise SystemExit(f"{artifact.name} compiled but is unusable: {exc}")
+    return artifact.name
 
 
 def find_root_dies(dwarf):
@@ -598,7 +660,7 @@ def find_root_dies(dwarf):
 
 
 def generate(library_path):
-    """Return (abi_header_text, api_cdef_text) for one library."""
+    """Return (abi_header_text, api_cdef_text, api_c_source) for one library."""
     with open(library_path, "rb") as handle:
         elf = ELFFile(handle)
         if not elf.has_dwarf_info():
@@ -647,7 +709,7 @@ def generate(library_path):
         f"typedef {root.kind} {root.tag} CPUArchState;",
         "",
     ])
-    return header, api_cdef
+    return header, api_cdef, "\n".join(api_emitter.typedefs)
 
 
 def main():
@@ -673,11 +735,11 @@ def main():
         target = entry.get("qemu_target", library.name)
         if target not in headers:
             log(f"generating {env_header} from {library.name}")
-            header, api_cdef = generate(library)
+            header, api_cdef, api_source = generate(library)
             headers[target] = header
             try:
                 modules[target] = compile_env_module(
-                    build_dir, target, mode, api_cdef)
+                    build_dir, target, mode, api_cdef, api_source)
                 log(f"compiled {modules[target]}")
             except Exception as exc:
                 log(f"warning: compiled env module for {target} failed "
