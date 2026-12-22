@@ -623,6 +623,7 @@ static void bl_setup_gt64120_jump_kernel(void **p, uint64_t run_addr,
     static const char pci_pins_cfg[PCI_NUM_PINS] = {
         10, 10, 11, 11 /* PIIX IRQRC[A:D] */
     };
+    uint16_t elcr = 0;
 
     /* Bus endianness is always reversed */
 #if TARGET_BIG_ENDIAN
@@ -675,6 +676,22 @@ static void bl_setup_gt64120_jump_kernel(void **p, uint64_t run_addr,
     bl_gen_write_u32(p, /* GT_PCI0_CFGDATA */
                      cpu_mips_phys_to_kseg1(NULL, 0x1be00000 + 0xcfc),
                      tswap32(ldl_be_p(pci_pins_cfg)));
+
+    /*
+     * PCI interrupts are level-triggered and shared, so select level mode
+     * for the lines they are routed to in the PIIX4 ELCR registers. The
+     * i8259 resets to edge mode, and Linux relies on the firmware for this.
+     * In edge mode, a device that raises a shared line while another device
+     * holds it high makes no new edge: its interrupt is lost, and the line
+     * stays high, so no device on it can interrupt again.
+     */
+    for (int i = 0; i < PCI_NUM_PINS; i++) {
+        elcr |= 1 << pci_pins_cfg[i];
+    }
+    bl_gen_write_u8(p, cpu_mips_phys_to_kseg1(NULL, 0x18000000 + 0x4d0),
+                    extract32(elcr, 0, 8));
+    bl_gen_write_u8(p, cpu_mips_phys_to_kseg1(NULL, 0x18000000 + 0x4d1),
+                    extract32(elcr, 8, 8));
 
     bl_gen_jump_kernel(p,
                        true, ENVP_VADDR - 64,
