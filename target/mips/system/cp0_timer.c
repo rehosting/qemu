@@ -22,6 +22,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/core/irq.h"
+#include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "system/kvm.h"
 #include "internal.h"
@@ -52,7 +53,10 @@ static void cpu_mips_timer_update(CPUMIPSState *env)
     timer_mod(env->timer, next_ns);
 }
 
-/* Expire the timer.  */
+/*
+ * Expire the timer. Called with the BQL held: CP0_Cause also holds the
+ * interrupt lines, which other threads update under the BQL.
+ */
 static void cpu_mips_timer_expire(CPUMIPSState *env)
 {
     cpu_mips_timer_update(env);
@@ -72,8 +76,16 @@ uint32_t cpu_mips_get_count(CPUMIPSState *env)
         now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         if (timer_pending(env->timer)
             && timer_expired(env->timer, now_ns)) {
-            /* The timer has already expired.  */
-            cpu_mips_timer_expire(env);
+            BQL_LOCK_GUARD();
+
+            /*
+             * The timer has already expired. Check again now that
+             * mips_timer_cb() cannot run: it may have handled this.
+             */
+            if (timer_pending(env->timer)
+                && timer_expired(env->timer, now_ns)) {
+                cpu_mips_timer_expire(env);
+            }
         }
 
         return cpu_mips_get_count_val(env);
@@ -101,6 +113,9 @@ void cpu_mips_store_count(CPUMIPSState *env, uint32_t count)
 
 void cpu_mips_store_compare(CPUMIPSState *env, uint32_t value)
 {
+    /* CP0_Cause and the timer are also updated by other threads */
+    BQL_LOCK_GUARD();
+
     env->CP0_Compare = value;
     if (!(env->CP0_Cause & (1 << CP0Ca_DC))) {
         cpu_mips_timer_update(env);

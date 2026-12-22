@@ -180,7 +180,8 @@ static void bl_gen_ori(void **p, bl_reg rt, bl_reg rs, uint16_t imm)
     bl_gen_i_type(p, 0x0d, rs, rt, imm);
 }
 
-static void bl_gen_sw_nm(void **ptr, bl_reg rt, uint8_t rs, uint16_t ofs12)
+static void bl_gen_store_nm(void **ptr, uint8_t funct4,
+                            bl_reg rt, uint8_t rs, uint16_t ofs12)
 {
     uint32_t insn = 0;
 
@@ -188,16 +189,25 @@ static void bl_gen_sw_nm(void **ptr, bl_reg rt, uint8_t rs, uint16_t ofs12)
     insn = deposit32(insn, 26, 6, 0b100001);
     insn = deposit32(insn, 21, 5, rt);
     insn = deposit32(insn, 16, 5, rs);
-    insn = deposit32(insn, 12, 4, 0b1001);
+    insn = deposit32(insn, 12, 4, funct4);
     insn = deposit32(insn, 0, 12, ofs12);
 
     st_nm32_p(ptr, insn);
 }
 
+static void bl_gen_sb(void **p, bl_reg rt, uint8_t base, uint16_t offset)
+{
+    if (bootcpu_supports_isa(ISA_NANOMIPS32)) {
+        bl_gen_store_nm(p, 0b0001, rt, base, offset);
+    } else {
+        bl_gen_i_type(p, 0x28, base, rt, offset);
+    }
+}
+
 static void bl_gen_sw(void **p, bl_reg rt, uint8_t base, uint16_t offset)
 {
     if (bootcpu_supports_isa(ISA_NANOMIPS32)) {
-        bl_gen_sw_nm(p, rt, base, offset);
+        bl_gen_store_nm(p, 0b1001, rt, base, offset);
     } else {
         bl_gen_i_type(p, 0x2b, base, rt, offset);
     }
@@ -286,6 +296,13 @@ void bl_gen_write_ulong(void **p, target_ulong addr, target_ulong val)
     } else {
         bl_gen_sw(p, BL_REG_K0, BL_REG_K1, 0x0);
     }
+}
+
+void bl_gen_write_u8(void **p, target_ulong addr, uint8_t val)
+{
+    bl_gen_li(p, BL_REG_K0, val);
+    bl_gen_load_ulong(p, BL_REG_K1, addr);
+    bl_gen_sb(p, BL_REG_K0, BL_REG_K1, 0x0);
 }
 
 void bl_gen_write_u32(void **p, target_ulong addr, uint32_t val)
